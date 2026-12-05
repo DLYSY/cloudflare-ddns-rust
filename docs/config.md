@@ -84,7 +84,16 @@ proxied = true
 
 同组的 A 和 AAAA 变更可以在一个请求中提交。每条记录分别记住上次由 Cloudflare 确认的 IP，失败不影响已确认的记录。批量请求被明确拒绝时会有限度地拆分以定位坏记录；遇到限流会暂停新写入。状态只存在于进程内，重启后第一次运行会重新同步。一次性 `run` 在探测或更新失败时返回非零状态。
 
-Docker 镜像默认使用 `--stdout-only`，由容器运行时负责日志保留，不会在数据目录写日志。直接运行二进制时保留原来的文件日志行为，也可手动加 `--stdout-only`。
+Docker 镜像默认使用 `--stdout-only`，由容器运行时负责日志保留，不会在数据目录写日志。Linux `scratch` 镜像包含 CA 证书以验证 HTTPS。直接运行二进制时保留原来的文件日志行为，也可手动加 `--stdout-only`。
+
+### 本地性能测试
+
+```sh
+DDNS_BENCH_RECORDS=100 DDNS_BENCH_BATCH_SIZE=200 \
+  cargo test --release --locked benchmark_rounds -- --ignored --nocapture
+```
+
+用 `DDNS_BENCH_BATCH_SIZE=1` 对比单条更新模式。测试以回环 HTTP 模拟探测源和 DNS API，不访问 Cloudflare。输出无变化和地址变化两种场景的写请求数、单轮 p95，以及 Linux 测试进程的 RSS / 峰值 RSS（包含模拟服务）。
 
 ## 获取 Zone ID
 
