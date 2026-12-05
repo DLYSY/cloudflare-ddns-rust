@@ -71,6 +71,8 @@ impl Mock {
 
     fn updater<'a>(&self, config: &'a Config) -> Updater<'a> {
         let client = Client::builder()
+            // The fixture is HTTP-only; do not require system CAs in the test image.
+            .tls_certs_only([])
             .no_proxy()
             .timeout(Duration::from_secs(10))
             .build()
