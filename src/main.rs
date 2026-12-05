@@ -1,20 +1,23 @@
+mod initialize;
 mod obj;
 mod run;
-mod initialize;
 mod setup;
 
 use initialize::{load_conf, parse_args};
 use setup::{install, uninstall};
 
 fn main() -> Result<(), String> {
-    match &*obj::ARGS { 
-        parse_args::Commands::Run { loops, datadir: _ } => {
+    match &*obj::ARGS {
+        parse_args::Commands::Run {
+            loops, stdout_only, ..
+        } => {
             load_conf::Config::init()?;
             let _logger = obj::init_log(
                 &load_conf::CONFIG
                     .get()
                     .ok_or("CONFIG_JSON 未初始化")?
-                    .log_level
+                    .log_level,
+                *stdout_only,
             )?;
 
             #[cfg(windows)]

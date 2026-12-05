@@ -13,7 +13,7 @@ pub static ARGS: LazyLock<parse_args::Commands> =
     LazyLock::new(|| parse_args::CliArgs::parse().command);
 
 pub static DATA_DIR: LazyLock<std::path::PathBuf> = LazyLock::new(|| {
-    let parse_args::Commands::Run { loops: _, datadir } = &*ARGS else {
+    let parse_args::Commands::Run { datadir, .. } = &*ARGS else {
         unreachable!()
     };
 
@@ -31,7 +31,15 @@ pub static DATA_DIR: LazyLock<std::path::PathBuf> = LazyLock::new(|| {
     })
 });
 
-pub fn init_log(log_level: &String) -> Result<LoggerHandle, String> {
+pub fn init_log(log_level: &str, stdout_only: bool) -> Result<LoggerHandle, String> {
+    if stdout_only {
+        return Logger::try_with_str(log_level)
+            .map_err(|e| format!("log 等级格式错误: {e}"))?
+            .log_to_stdout()
+            .format(detailed_format)
+            .start()
+            .map_err(|e| format!("无法创建 logger: {e}"));
+    }
     let logger = Logger::try_with_str(log_level)
         .map_err(|e| format!("log 等级格式错误，参考 https://docs.rs/flexi_logger/latest/flexi_logger/struct.LogSpecification.html \n{e}"))?
         .log_to_file(

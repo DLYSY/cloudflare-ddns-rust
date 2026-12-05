@@ -1,15 +1,15 @@
-#[allow(unused_imports)]
-use log::{debug, error, info};
+use log::debug;
+#[cfg(windows)]
+use log::error;
 use std::sync::LazyLock;
 use tokio::sync::watch::{self, Receiver, Sender};
-use tokio::task::JoinHandle;
 use tokio::time::{Duration, sleep};
 
 #[cfg(windows)]
 use windows_services::{Command, Service};
 
-use crate::initialize::load_conf::{self, RecordType};
-use crate::run::update_ip::update_ip;
+use crate::initialize::load_conf;
+use crate::run::update_ip::Updater;
 mod update_ip;
 
 #[derive(PartialEq)]
@@ -25,45 +25,14 @@ static LOOP_SIGNAL: LazyLock<(Sender<SignalType>, Receiver<SignalType>)> =
 
 fn system_signal_handler() {
     debug!("退出中...");
-    LOOP_SIGNAL.0.send(SignalType::Stop).unwrap();
+    let _ = LOOP_SIGNAL.0.send(SignalType::Stop);
 }
 
 pub fn run(loops_run: bool) -> Result<(), String> {
-    let conf: &'static load_conf::Config = load_conf::CONFIG
-        .get()
-        .ok_or("运行run函数时，CONFIG_JSON 未初始化")?;
-
-    type AsyncTask<T> = Box<dyn Fn() -> JoinHandle<T> + Send + Sync>;
-
-    let run_once: AsyncTask<()> = if !conf.ipv4_records.is_empty() && conf.ipv6_records.is_empty() {
-        info!("没有找到需要更新的ipv6记录");
-        Box::new(move || tokio::spawn(update_ip(RecordType::A, &conf.ipv4_records, &conf.ipv4_url)))
-    } else if conf.ipv4_records.is_empty() && !conf.ipv6_records.is_empty() {
-        info!("没有找到需要更新的ipv4记录");
-        Box::new(move || {
-            tokio::spawn(update_ip(
-                RecordType::AAAA,
-                &conf.ipv6_records,
-                &conf.ipv6_url,
-            ))
-        })
-    } else if !conf.ipv4_records.is_empty() && !conf.ipv6_records.is_empty() {
-        Box::new(move || {
-            let task_v4 =
-                tokio::spawn(update_ip(RecordType::A, &conf.ipv4_records, &conf.ipv4_url));
-            let task_v6 = tokio::spawn(update_ip(
-                RecordType::AAAA,
-                &conf.ipv6_records,
-                &conf.ipv6_url,
-            ));
-            tokio::spawn(async move {
-                let _ = tokio::join!(task_v4, task_v6);
-            })
-        })
-    } else {
-        return Err("未配置任何dns_records".to_string());
-    };
-
+    let conf = load_conf::CONFIG.get().ok_or("CONFIG 未初始化")?;
+    if conf.records.is_empty() {
+        return Err("未配置任何 dns_records".into());
+    }
     if conf.mutli_thread {
         tokio::runtime::Builder::new_multi_thread()
     } else {
@@ -71,50 +40,32 @@ pub fn run(loops_run: bool) -> Result<(), String> {
     }
     .enable_all()
     .build()
-    .map_err(|e| {
-        let e = format!("无法创建tokio runtime，回溯错误：{e}");
-        error!("{e}");
-        e
-    })?
+    .map_err(|e| format!("无法创建 Tokio runtime: {e}"))?
     .block_on(async {
-        if loops_run {
-            let mut rx = LOOP_SIGNAL.1.clone();
-            #[cfg(windows)]
-            let mut rx_pause = LOOP_SIGNAL.1.clone();
-
-            ctrlc::set_handler(system_signal_handler).map_err(|e| {
-                let e = format!("无法创建系统信号处理器 | {e}");
-                error!("{e}");
-                e
-            })?;
-
-            loop {
-                run_once().await.map_err(|e| {
-                    let e = format!("tokio运行时错误: {e}");
-                    error!("{e}");
-                    e
-                })?;
-                info!("本次更新完成");
-
-                tokio::select! {
-                    _ = rx.wait_for(|signal| signal == &SignalType::Stop) => return Ok(()),
-                    _ = sleep(Duration::from_secs(conf.delay))=>(),
-                }
-
-                #[cfg(windows)]
-                tokio::select! {
-                    _ = rx.wait_for(|signal| signal == &SignalType::Stop) => return Ok(()),
-                    _ = rx_pause.wait_for(|signal| signal != &SignalType::Pause)=>(),
-                }
+        let mut updater = Updater::new(conf).map_err(|e| format!("无法创建 HTTP 客户端: {e}"))?;
+        if !loops_run {
+            return updater.tick().await.map_err(str::to_owned);
+        }
+        let mut rx = LOOP_SIGNAL.1.clone();
+        #[cfg(windows)]
+        let mut rx_pause = LOOP_SIGNAL.1.clone();
+        ctrlc::set_handler(system_signal_handler)
+            .map_err(|e| format!("无法创建系统信号处理器: {e}"))?;
+        loop {
+            tokio::select! {
+                biased;
+                _ = rx.wait_for(|signal| signal == &SignalType::Stop) => return Ok(()),
+                _ = updater.tick() => (),
             }
-        } else {
-            run_once().await.map_err(|e| {
-                let e = format!("tokio运行时错误: {e}");
-                error!("{e}");
-                e
-            })?;
-            info!("更新完成");
-            Ok(())
+            tokio::select! {
+                _ = rx.wait_for(|signal| signal == &SignalType::Stop) => return Ok(()),
+                _ = sleep(Duration::from_secs(conf.delay)) => (),
+            }
+            #[cfg(windows)]
+            tokio::select! {
+                _ = rx.wait_for(|signal| signal == &SignalType::Stop) => return Ok(()),
+                _ = rx_pause.wait_for(|signal| signal != &SignalType::Pause) => (),
+            }
         }
     })
 }
@@ -141,10 +92,9 @@ pub fn run_service_windows() -> Result<(), &'static str> {
         .can_pause()
         .run(|_, command| match command {
             Command::Start => {
-                task = Some(std::thread::spawn(|| match run(true) {
-                    Ok(()) => (),
-                    Err(_) => {
-                        error!("检测到服务环境，强制退出进程...");
+                task = Some(std::thread::spawn(|| {
+                    if let Err(e) = run(true) {
+                        error!("服务退出: {e}");
                         std::process::exit(1)
                     }
                 }));
