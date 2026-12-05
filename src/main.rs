@@ -1,21 +1,16 @@
+mod initialize;
 mod obj;
 mod run;
-mod initialize;
 mod setup;
 
 use initialize::{load_conf, parse_args};
 use setup::{install, uninstall};
 
 fn main() -> Result<(), String> {
-    match &*obj::ARGS { 
-        parse_args::Commands::Run { loops, datadir: _ } => {
-            load_conf::Config::init()?;
-            let _logger = obj::init_log(
-                &load_conf::CONFIG
-                    .get()
-                    .ok_or("CONFIG_JSON 未初始化")?
-                    .log_level
-            )?;
+    match &*obj::ARGS {
+        parse_args::Commands::Run { loops, datadir } => {
+            load_conf::Config::init(datadir)?;
+            let _logger = obj::init_log(datadir)?;
 
             #[cfg(windows)]
             if *loops {
@@ -30,17 +25,15 @@ fn main() -> Result<(), String> {
             }
             run::run(*loops)?;
         }
-        parse_args::Commands::Install { component } => match component {
-            parse_args::InstallComponents::Service => install::service()?,
-            parse_args::InstallComponents::Schedule => install::schedule()?,
+        parse_args::Commands::Install { component, datadir } => match component {
+            parse_args::InstallComponents::Service => install::service(datadir)?,
+            parse_args::InstallComponents::Schedule => install::schedule(datadir)?,
             #[cfg(unix)]
             parse_args::InstallComponents::Cron => install::cron()?,
         },
         parse_args::Commands::Uninstall { component } => match component {
             parse_args::UninstallComponents::Service => uninstall::service()?,
             parse_args::UninstallComponents::Schedule => uninstall::schedule()?,
-            #[cfg(unix)]
-            parse_args::UninstallComponents::Cron => uninstall::cron()?,
         },
     }
     Ok(())

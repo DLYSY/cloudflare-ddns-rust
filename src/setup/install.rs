@@ -1,35 +1,24 @@
 use std::env::current_exe;
-use std::process;
+#[cfg(unix)]
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::process::Command;
 
-pub fn service() -> Result<(), String> {
+pub fn service(datadir: &PathBuf) -> Result<(), String> {
     if cfg!(windows) {
-        let (service_name, start_type, service_command) = if cfg!(debug_assertions) {
-            (
-                "CloudflareDDNS(debug)",
-                "start=demand",
-                format!(
-                    "\"{}\" run --loops --debug",
-                    std::env::current_exe().unwrap().display()
-                ),
-            )
-        } else {
-            (
-                "CloudflareDDNS",
-                "start=delayed-auto",
-                format!(
-                    "\"{}\" run --loops",
-                    std::env::current_exe().unwrap().display()
-                ),
-            )
-        };
+        let service_command = format!(
+            "\"{}\" run --loops --datadir \"{}\"",
+            std::env::current_exe().unwrap().display(),
+            datadir.to_string_lossy()
+        );
 
-        process::Command::new("sc")
+        Command::new("sc")
             .args([
                 "create",
-                service_name,
-                start_type,
+                "CloudflareDDNS",
+                "start=delayed-auto",
                 "binPath=",
-                service_command.as_str(),
+                &service_command,
             ])
             .status()
             .map_err(|e| format!("创建服务失败，回溯错误：{e}"))?
@@ -37,20 +26,21 @@ pub fn service() -> Result<(), String> {
             .then(|| ())
             .ok_or("创建服务失败，请检查是否有管理员权限")?;
     } else if cfg!(unix) {
-        let service_file = concat!(
-            "[Unit]\n",
-            "Description=CloudflareDDNS Service\n",
-            "After=network.target\n\n",
-            "[Service]\n",
-            "Type=simple\n",
-            "ExecStart={} run --loops\n",
-            "Restart=on-failure\n",
-            "KillSignal=SIGINT\n",
-            "TimeoutStopSec=20\n\n",
-            "[Install]\n",
-            "WantedBy=multi-user.target"
-        )
-        .replace("{}", current_exe().unwrap().to_str().unwrap());
+        let service_file = format!(
+            "[Unit]
+Description=CloudflareDDNS Service
+After=network.target\n
+[Service]
+Type=simple
+ExecStart={} run --loops --data_dir {}
+Restart=on-failure
+KillSignal=SIGINT
+TimeoutStopSec=20\n
+[Install]
+WantedBy=multi-user.target",
+            current_exe().unwrap().display(),
+            datadir.display()
+        );
 
         std::fs::write("/etc/systemd/system/cloudflareddns.service", service_file)
             .map_err(|e| format!("创建服务失败，请检查是否有管理员权限，回溯错误：{e}"))?;
@@ -58,75 +48,97 @@ pub fn service() -> Result<(), String> {
     Ok(())
 }
 
-pub fn schedule() -> Result<(), String> {
-    if cfg!(windows) {
-        process::Command::new("schtasks")
-            .args([
-                "/create",
-                "/tn",
-                "CloudflareDDNS",
-                "/sc",
-                "MINUTE",
-                "/mo",
-                "2",
-                "/tr",
-                format!(
-                    "\"{}\" run --once",
-                    std::env::current_exe().unwrap().display()
-                )
-                .as_str(),
-                "/ru",
-                "System",
-            ])
-            .status()
-            .map_err(|e| format!("创建计划任务失败，回溯错误：{e}"))?
-            .success()
-            .then(|| ())
-            .ok_or("创建计划任务失败，请检查是否有管理员权限")?;
-    } else if cfg!(unix) {
-        let service_file = concat!(
-            "[Unit]\n",
-            "Description=CloudflareDDNS Once Service\n\n",
-            "[Service]\n",
-            "Type=oneshot\n",
-            "ExecStart={} run --once",
-        )
-        .replace("{}", current_exe().unwrap().to_str().unwrap());
+#[cfg(windows)]
+pub fn schedule(datadir: &PathBuf) -> Result<(), String> {
+    let schedule_command = format!(
+        "\"{}\" run --loops --datadir \"{}\"",
+        std::env::current_exe().unwrap().display(),
+        datadir.display()
+    );
 
-        let timer_file = concat!(
-            "[Unit]\n",
-            "Description=Runs CloudflareDDNS Once Service every 2 minutes\n",
-            "After=network.target\n\n",
-            "[Timer]\n",
-            "OnBootSec=2min\n",
-            "OnUnitActiveSec=2min\n\n",
-            "[Install]\n",
-            "WantedBy=timers.target"
-        );
-
-        std::fs::write("/etc/systemd/system/cloudflareddns.service", service_file)
-            .and(std::fs::write(
-                "/etc/systemd/system/cloudflareddns.timer",
-                timer_file,
-            ))
-            .map_err(|e| format!("创建systemd timer失败，请检查是否有管理员权限，回溯错误：{e}"))?;
-    }
+    Command::new("schtasks")
+        .args([
+            "/create",
+            "/tn",
+            "CloudflareDDNS",
+            "/sc",
+            "MINUTE",
+            "/mo",
+            "2",
+            "/tr",
+            &schedule_command,
+            "/ru",
+            "System",
+        ])
+        .status()
+        .map_err(|e| format!("创建计划任务失败，回溯错误：{e}"))?
+        .success()
+        .then(|| ())
+        .ok_or("创建计划任务失败，请检查是否有管理员权限")?;
     Ok(())
 }
 
 #[cfg(unix)]
-pub fn cron() -> Result<(), String> {
-    let cron_job = format!(
-        "*/2 * * * * {} run --once\n",
-        std::env::current_exe().unwrap().display()
-    );
-    process::Command::new("sh")
-        .arg("-c")
-        .arg(format!(
-            "(crontab -l 2>/dev/null; echo \"{}\") | crontab -",
-            cron_job
-        ))
-        .status()
-        .map_err(|e| format!("创建计划任务失败，回溯错误：{e}"))?;
-    Ok(())
+pub fn schedule() -> Result<(), String> {
+    match Command::new("systemctl").arg("--version").status() {
+        Ok(s) if s.success() => {
+            let service_file = format!(
+                "[Unit]
+Description=CloudflareDDNS Once Service\n
+[Service]
+Type=oneshot
+ExecStart={} run --datadir {}",
+                current_exe().unwrap().display(),
+                datadir.display()
+            );
+
+            let timer_file = concat!(
+                "[Unit]\n",
+                "Description=Runs CloudflareDDNS Once Service every 2 minutes\n",
+                "After=network.target\n\n",
+                "[Timer]\n",
+                "OnBootSec=2min\n",
+                "OnUnitActiveSec=2min\n\n",
+                "[Install]\n",
+                "WantedBy=timers.target"
+            );
+            std::fs::write("/etc/systemd/system/cloudflareddns.service", service_file)
+                .and(std::fs::write(
+                    "/etc/systemd/system/cloudflareddns.timer",
+                    timer_file,
+                ))
+                .map_err(|e| {
+                    format!("创建systemd timer失败，请检查是否有管理员权限，回溯错误：{e}")
+                })?;
+        }
+        Ok(s) => todo!(),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            todo!()
+        }
+
+        Err(e) => {
+            todo!()
+        }
+    };
+
+    //2>/dev/null：丢弃错误信息
+    match Command::new("crontab").arg("-V").status() {
+        Ok(s) if s.success() => {
+            let cron_job = format!(
+                "*/2 * * * * {} run --datadir {} > /dev/null 2>&1\n",
+                std::env::current_exe().unwrap().display(),
+                datadir.display()
+            );
+            Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "(crontab -l 2>/dev/null; echo \"{}\") | crontab -",
+                    cron_job
+                ))
+                .status()
+                .map_err(|e| format!("创建计划任务失败，回溯错误：{e}"))?;
+        }
+        Ok(s) => todo!(),
+        Err(e) => todo!(),
+    }
 }
