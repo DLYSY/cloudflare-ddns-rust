@@ -19,6 +19,10 @@ pub enum Commands {
         /// data path, default is <current execute>/data
         #[arg(long)]
         datadir: Option<std::path::PathBuf>,
+
+        /// Write logs to stdout only, without a file writer or rotation.
+        #[arg(long)]
+        stdout_only: bool,
     },
     /// Install components
     Install {
