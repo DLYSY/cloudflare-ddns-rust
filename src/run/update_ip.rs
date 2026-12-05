@@ -113,20 +113,20 @@ async fn ask_api(ip: IpAddr, info: &'static DnsRecord) -> Result<(), ()> {
         .send()
         .await
     {
-        Ok(success) => {
-            if success.status().is_success() {
-                debug_assert_eq!(success.version(), Version::HTTP_2);
-                debug!(" 成功: {}", serde_json::to_string(&json_body).unwrap());
-            } else {
-                warn!(
-                    "更新:{},类型:{}时服务器返回码:{}",
-                    json_body.name,
-                    json_body.record_type,
-                    success.status().as_u16()
-                );
-                return Err(());
-            }
+        Ok(success) if success.status().is_success() => {
+            debug_assert_eq!(success.version(), Version::HTTP_2);
+            debug!(" 成功: {}", serde_json::to_string(&json_body).unwrap());
         }
+        Ok(success) => {
+            warn!(
+                "更新:{},类型:{}时服务器返回码:{}",
+                json_body.name,
+                json_body.record_type,
+                success.status().as_u16()
+            );
+            return Err(());
+        }
+
         Err(error) => {
             debug!("{error}");
             if error.is_timeout() {
@@ -151,7 +151,11 @@ async fn ask_api(ip: IpAddr, info: &'static DnsRecord) -> Result<(), ()> {
     Ok(())
 }
 
-pub async fn update_ip(ip_version: RecordType, records: &'static Vec<DnsRecord>, get_ip_url: &url::Url) {
+pub async fn update_ip(
+    ip_version: RecordType,
+    records: &'static Vec<DnsRecord>,
+    get_ip_url: &url::Url,
+) {
     let ip = match get_ip(ip_version, get_ip_url).await {
         Ok(success) => {
             debug!("获取成功，当前IPv{}地址为：{}", ip_version.as_u8(), success);
@@ -179,8 +183,7 @@ pub async fn update_ip(ip_version: RecordType, records: &'static Vec<DnsRecord>,
     let mut task_set = tokio::task::JoinSet::new();
 
     // record 借自全局配置，是 &'static Vec<DnsRecord>，可以直接跨任务传递，无需 clone
-    for record in records
-    {
+    for record in records {
         task_set.spawn(ask_api(ip, record));
     }
 

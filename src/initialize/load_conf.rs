@@ -1,4 +1,3 @@
-use crate::obj::DATA_DIR;
 use log::{debug, error, trace};
 use regex::{Regex, RegexBuilder};
 use std::sync::{LazyLock, OnceLock};
@@ -58,7 +57,7 @@ pub struct DnsRecord {
 fn get_default_delay() -> u64 {
     60
 }
-fn get_default_mutli_thread() -> bool {
+fn get_default_multi_thread() -> bool {
     false
 }
 fn get_default_log_level() -> String {
@@ -79,8 +78,8 @@ fn get_default_ipv6_url() -> url::Url {
 pub struct RawConfig {
     #[serde(default = "get_default_delay")]
     pub delay: u64,
-    #[serde(default = "get_default_mutli_thread")]
-    pub mutli_thread: bool,
+    #[serde(default = "get_default_multi_thread")]
+    pub multi_thread: bool,
     #[serde(default = "get_default_log_level")]
     pub log_level: String,
     #[serde(default = "get_default_ipv4_url")]
@@ -108,7 +107,7 @@ impl ConfigFile {
 #[derive(Debug)]
 pub struct Config {
     pub delay: u64,
-    pub mutli_thread: bool,
+    pub multi_thread: bool,
     pub log_level: String,
     pub ipv4_url: url::Url,
     pub ipv6_url: url::Url,
@@ -117,13 +116,13 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn init() -> Result<(), String> {
-        let config_file = if DATA_DIR.join("config.toml").exists() {
+    pub fn init(datadir: &std::path::PathBuf) -> Result<(), String> {
+        let config_file = if datadir.join("config.toml").exists() {
             trace!("找到 config.toml");
-            ConfigFile::Toml(fs::read(DATA_DIR.join("config.toml")).unwrap())
-        } else if DATA_DIR.join("config.json").exists() {
+            ConfigFile::Toml(fs::read(datadir.join("config.toml")).unwrap())
+        } else if datadir.join("config.json").exists() {
             trace!("找到 config.json");
-            ConfigFile::Json(fs::File::open(DATA_DIR.join("config.json")).unwrap())
+            ConfigFile::Json(fs::File::open(datadir.join("config.json")).unwrap())
         } else {
             error!("找不到 config.toml 或 config.json");
             return Err("找不到 config.toml 或 config.json".to_string());
@@ -139,7 +138,7 @@ impl Config {
 
                 CONFIG.set(Config {
                     delay: raw_config.delay,
-                    mutli_thread: raw_config.mutli_thread,
+                    multi_thread: raw_config.multi_thread,
                     log_level: raw_config.log_level,
                     ipv4_url: raw_config.ipv4_url,
                     ipv6_url: raw_config.ipv6_url,

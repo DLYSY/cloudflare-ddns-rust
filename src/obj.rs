@@ -4,39 +4,19 @@ use flexi_logger::{
     colored_detailed_format, detailed_format,
 };
 use log::debug;
-use std::env::{current_dir, current_exe};
 use std::sync::LazyLock;
 
-use crate::initialize::parse_args;
+use crate::initialize::{load_conf::CONFIG, parse_args};
 
 pub static ARGS: LazyLock<parse_args::Commands> =
     LazyLock::new(|| parse_args::CliArgs::parse().command);
 
-pub static DATA_DIR: LazyLock<std::path::PathBuf> = LazyLock::new(|| {
-    let parse_args::Commands::Run { loops: _, datadir } = &*ARGS else {
-        unreachable!()
-    };
-
-    datadir.clone().unwrap_or_else(|| {
-        if cfg!(debug_assertions) {
-            current_dir().expect("无法读取当前工作目录")
-        } else {
-            current_exe()
-                .expect("无法读取二进制文件路径")
-                .parent()
-                .expect("无法读取二进制文件所在目录")
-                .to_path_buf()
-        }
-        .join("data")
-    })
-});
-
-pub fn init_log(log_level: &String) -> Result<LoggerHandle, String> {
-    let logger = Logger::try_with_str(log_level)
+pub fn init_log(datadir: &std::path::PathBuf) -> Result<LoggerHandle, String> {
+    let logger = Logger::try_with_str(&CONFIG.get().ok_or("CONFIG_JSON 未初始化")?.log_level)
         .map_err(|e| format!("log 等级格式错误，参考 https://docs.rs/flexi_logger/latest/flexi_logger/struct.LogSpecification.html \n{e}"))?
         .log_to_file(
             FileSpec::default()
-                .directory(DATA_DIR.join("logs")) //定义日志文件位置
+                .directory(datadir.join("logs")) //定义日志文件位置
                 .basename("ddns"),
         ) //定义日志文件名，不包含后缀
         .duplicate_to_stdout(Duplicate::Trace) //复制日志到控制台

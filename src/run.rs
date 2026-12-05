@@ -64,7 +64,7 @@ pub fn run(loops_run: bool) -> Result<(), String> {
         return Err("未配置任何dns_records".to_string());
     };
 
-    if conf.mutli_thread {
+    if conf.multi_thread {
         tokio::runtime::Builder::new_multi_thread()
     } else {
         tokio::runtime::Builder::new_current_thread()
