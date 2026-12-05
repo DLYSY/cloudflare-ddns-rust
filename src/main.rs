@@ -28,8 +28,6 @@ fn main() -> Result<(), String> {
         parse_args::Commands::Install { component, datadir } => match component {
             parse_args::InstallComponents::Service => install::service(datadir)?,
             parse_args::InstallComponents::Schedule => install::schedule(datadir)?,
-            #[cfg(unix)]
-            parse_args::InstallComponents::Cron => install::cron()?,
         },
         parse_args::Commands::Uninstall { component } => match component {
             parse_args::UninstallComponents::Service => uninstall::service()?,

@@ -79,7 +79,7 @@ pub fn schedule(datadir: &PathBuf) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-pub fn schedule() -> Result<(), String> {
+pub fn schedule(datadir: &PathBuf) -> Result<(), String> {
     match Command::new("systemctl").arg("--version").status() {
         Ok(s) if s.success() => {
             let service_file = format!(
@@ -110,20 +110,20 @@ ExecStart={} run --datadir {}",
                 .map_err(|e| {
                     format!("创建systemd timer失败，请检查是否有管理员权限，回溯错误：{e}")
                 })?;
+            return Ok(());
         }
-        Ok(s) => todo!(),
+        Ok(s) => return Err(format!("systemctl 命令存在但运行错误\n回溯错误：{}", s)),
+
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            todo!()
+            println!("找不到 systemctl，尝试使用 crontab");
         }
 
-        Err(e) => {
-            todo!()
-        }
+        Err(e) => return Err(format!("尝试使用systemctl时发生错误：\n{}", e)),
     };
 
     //2>/dev/null：丢弃错误信息
-    match Command::new("crontab").arg("-V").status() {
-        Ok(s) if s.success() => {
+    match Command::new("crontab").status() {
+        Ok(_) => {
             let cron_job = format!(
                 "*/2 * * * * {} run --datadir {} > /dev/null 2>&1\n",
                 std::env::current_exe().unwrap().display(),
@@ -138,7 +138,10 @@ ExecStart={} run --datadir {}",
                 .status()
                 .map_err(|e| format!("创建计划任务失败，回溯错误：{e}"))?;
         }
-        Ok(s) => todo!(),
-        Err(e) => todo!(),
-    }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err("找不到crontab命令".to_string());
+        }
+        Err(e) => return Err(format!("尝试使用crontab时发生错误：\n{}", e)),
+    };
+    Ok(())
 }
