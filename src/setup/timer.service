@@ -1,0 +1,6 @@
+[Unit]
+Description=CloudflareDDNS Once Service
+
+[Service]
+Type=oneshot
+ExecStart={{current_exe}} run --datadir {{datadir}}

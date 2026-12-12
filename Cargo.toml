@@ -21,6 +21,7 @@ parking_lot = "*"
 regex = "*"
 toml = "*"
 url = { version = "*", features = ["serde"] }
+tera = {version = "2", features = ["fast"]}
 
 [target.'cfg(not(windows))'.dependencies]
 reqwest = { version = "*", default-features = false, features = [

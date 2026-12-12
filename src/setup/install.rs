@@ -1,58 +1,86 @@
 use std::env::current_exe;
-#[cfg(unix)]
-use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::Command;
 
+// #[cfg(windows)]
+// pub fn service(datadir: &PathBuf) -> Result<(), String> {
+//     let service_command = format!(
+//         "\"{}\" run --loops --datadir \"{}\"",
+//         current_exe().unwrap().display(),
+//         datadir.to_string_lossy()
+//     );
+
+//     Command::new("sc")
+//         .args([
+//             "create",
+//             "CloudflareDDNS",
+//             "start=delayed-auto",
+//             "binPath=",
+//             &service_command,
+//         ])
+//         .status()
+//         .map_err(|e| format!("创建服务失败，回溯错误：{e}"))?
+//         .success()
+//         .then(|| ())
+//         .ok_or("创建服务失败，请检查是否有管理员权限")?;
+//     Ok(())
+// }
+// #[cfg(unix)]
 pub fn service(datadir: &PathBuf) -> Result<(), String> {
-    if cfg!(windows) {
-        let service_command = format!(
-            "\"{}\" run --loops --datadir \"{}\"",
-            std::env::current_exe().unwrap().display(),
-            datadir.to_string_lossy()
-        );
+    use std::io::ErrorKind;
+    use tera::{Context, Tera};
 
-        Command::new("sc")
-            .args([
-                "create",
-                "CloudflareDDNS",
-                "start=delayed-auto",
-                "binPath=",
-                &service_command,
-            ])
-            .status()
-            .map_err(|e| format!("创建服务失败，回溯错误：{e}"))?
-            .success()
-            .then(|| ())
-            .ok_or("创建服务失败，请检查是否有管理员权限")?;
-    } else if cfg!(unix) {
-        let service_file = format!(
-            "[Unit]
-Description=CloudflareDDNS Service
-After=network.target\n
-[Service]
-Type=simple
-ExecStart={} run --loops --data_dir {}
-Restart=on-failure
-KillSignal=SIGINT
-TimeoutStopSec=20\n
-[Install]
-WantedBy=multi-user.target",
-            current_exe().unwrap().display(),
-            datadir.display()
-        );
+    match Command::new("systemctl").arg("--version").status() {
+        Ok(_) => {
+            let mut tera = Tera::new();
+            tera.add_raw_template("cloudflareddns.service", include_str!("systemd.service"))
+                .unwrap();
 
-        std::fs::write("/etc/systemd/system/cloudflareddns.service", service_file)
+            let mut context = Context::new();
+            context.insert("current_exe", &current_exe().unwrap());
+            context.insert("datadir", datadir);
+
+            std::fs::write(
+                "/etc/systemd/system/cloudflareddns.service",
+                tera.render("cloudflareddns.service", &context).unwrap(),
+            )
             .map_err(|e| format!("创建服务失败，请检查是否有管理员权限，回溯错误：{e}"))?;
+            return Ok(());
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            println!("找不到 systemctl，尝试使用 openrc");
+        }
+        Err(e) => {}
     }
+
+    match Command::new("rc-status").status() {
+        Ok(_) => {
+            let mut tera = Tera::new();
+            tera.add_raw_template("cloudflareddns", include_str!("openrc.sh"))
+                .unwrap();
+
+            let mut context = Context::new();
+            context.insert("current_exe", &current_exe().unwrap());
+            context.insert("datadir", datadir);
+
+            std::fs::write(
+                "/etc/init.d/cloudflareddns",
+                tera.render("cloudflareddns", &context).unwrap(),
+            )
+            .map_err(|e| format!("创建服务失败，请检查是否有管理员权限，回溯错误：{e}"))?;
+            return Ok(());
+        }
+        Err(_) => todo!(),
+    }
+
     Ok(())
 }
 
 #[cfg(windows)]
 pub fn schedule(datadir: &PathBuf) -> Result<(), String> {
     let schedule_command = format!(
-        "\"{}\" run --loops --datadir \"{}\"",
-        std::env::current_exe().unwrap().display(),
+        "\"{}\" run --datadir \"{}\"",
+        current_exe().unwrap().display(),
         datadir.display()
     );
 
@@ -80,36 +108,28 @@ pub fn schedule(datadir: &PathBuf) -> Result<(), String> {
 
 #[cfg(unix)]
 pub fn schedule(datadir: &PathBuf) -> Result<(), String> {
+    use std::io::ErrorKind;
+    use tera::{Context, Tera};
+
     match Command::new("systemctl").arg("--version").status() {
         Ok(s) if s.success() => {
-            let service_file = format!(
-                "[Unit]
-Description=CloudflareDDNS Once Service\n
-[Service]
-Type=oneshot
-ExecStart={} run --datadir {}",
-                current_exe().unwrap().display(),
-                datadir.display()
-            );
+            let mut tera = Tera::new();
+            tera.add_raw_template("cloudflareddns.service", include_str!("timer.service"))
+                .unwrap();
 
-            let timer_file = concat!(
-                "[Unit]\n",
-                "Description=Runs CloudflareDDNS Once Service every 2 minutes\n",
-                "After=network.target\n\n",
-                "[Timer]\n",
-                "OnBootSec=2min\n",
-                "OnUnitActiveSec=2min\n\n",
-                "[Install]\n",
-                "WantedBy=timers.target"
-            );
-            std::fs::write("/etc/systemd/system/cloudflareddns.service", service_file)
-                .and(std::fs::write(
-                    "/etc/systemd/system/cloudflareddns.timer",
-                    timer_file,
-                ))
-                .map_err(|e| {
-                    format!("创建systemd timer失败，请检查是否有管理员权限，回溯错误：{e}")
-                })?;
+            let mut context = Context::new();
+            context.insert("current_exe", &current_exe().unwrap());
+            context.insert("datadir", datadir);
+
+            std::fs::write(
+                "/etc/systemd/system/cloudflareddns.service",
+                tera.render("cloudflareddns.service", &context).unwrap(),
+            )
+            .and(std::fs::write(
+                "/etc/systemd/system/cloudflareddns.timer",
+                include_str!("timer.timer"),
+            ))
+            .map_err(|e| format!("创建systemd timer失败，请检查是否有管理员权限，回溯错误：{e}"))?;
             return Ok(());
         }
         Ok(s) => return Err(format!("systemctl 命令存在但运行错误\n回溯错误：{}", s)),
@@ -126,7 +146,7 @@ ExecStart={} run --datadir {}",
         Ok(_) => {
             let cron_job = format!(
                 "*/2 * * * * {} run --datadir {} > /dev/null 2>&1\n",
-                std::env::current_exe().unwrap().display(),
+                current_exe().unwrap().display(),
                 datadir.display()
             );
             Command::new("sh")

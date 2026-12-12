@@ -1,0 +1,10 @@
+[Unit]
+Description=Runs CloudflareDDNS Once Service every 2 minutes
+After=network.target
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+
+[Install]
+WantedBy=timers.target
