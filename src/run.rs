@@ -8,7 +8,7 @@ use tokio::time::{Duration, sleep};
 #[cfg(windows)]
 use windows_services::{Command, Service};
 
-use crate::initialize::load_conf;
+use crate::initialize::load_conf::Config;
 use crate::run::update_ip::Updater;
 mod update_ip;
 
@@ -28,11 +28,7 @@ fn system_signal_handler() {
     let _ = LOOP_SIGNAL.0.send(SignalType::Stop);
 }
 
-pub fn run(loops_run: bool) -> Result<(), String> {
-    let conf = load_conf::CONFIG.get().ok_or("CONFIG 未初始化")?;
-    if conf.records.is_empty() {
-        return Err("未配置任何 dns_records".into());
-    }
+pub fn run(conf: &Config, loops_run: bool) -> Result<(), String> {
     if conf.multi_thread {
         tokio::runtime::Builder::new_multi_thread()
     } else {
@@ -46,45 +42,29 @@ pub fn run(loops_run: bool) -> Result<(), String> {
         if !loops_run {
             return updater.tick().await.map_err(str::to_owned);
         }
-        let mut rx = LOOP_SIGNAL.1.clone();
-        #[cfg(windows)]
-        let mut rx_pause = LOOP_SIGNAL.1.clone();
         ctrlc::set_handler(system_signal_handler)
             .map_err(|e| format!("无法创建系统信号处理器: {e}"))?;
-        loop {
-            tokio::select! {
-                biased;
-                _ = rx.wait_for(|signal| signal == &SignalType::Stop) => return Ok(()),
-                _ = updater.tick() => (),
-            }
-            tokio::select! {
-                _ = rx.wait_for(|signal| signal == &SignalType::Stop) => return Ok(()),
-                _ = sleep(Duration::from_secs(conf.delay)) => (),
-            }
-            #[cfg(windows)]
-            tokio::select! {
-                _ = rx.wait_for(|signal| signal == &SignalType::Stop) => return Ok(()),
-                _ = rx_pause.wait_for(|signal| signal != &SignalType::Pause) => (),
-            }
+        let mut stop = LOOP_SIGNAL.1.clone();
+        #[cfg(windows)]
+        let mut pause = stop.clone();
+        // 停止信号统一打断请求、定时等待和服务暂停，不必每个阶段重新订阅。
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|s| *s == SignalType::Stop) => Ok(()),
+            _ = async {
+                loop {
+                    #[cfg(windows)]
+                    let _ = pause.wait_for(|s| *s == SignalType::Run).await;
+                    let _ = updater.tick().await;
+                    sleep(Duration::from_secs(conf.delay)).await;
+                }
+            } => Ok(()),
         }
     })
 }
 
 #[cfg(windows)]
-fn send_service_signal(signal: SignalType) {
-    LOOP_SIGNAL
-        .0
-        .send(signal)
-        .map_err(|e| {
-            let e = format!("LOOP_SIGNAL 已关闭 | {e}");
-            error!("{e}");
-            e
-        })
-        .expect("LOOP_SIGNAL 已关闭");
-}
-
-#[cfg(windows)]
-pub fn run_service_windows() -> Result<(), &'static str> {
+pub fn run_service_windows(config: &std::sync::Arc<Config>) -> Result<(), &'static str> {
     let mut task: Option<std::thread::JoinHandle<()>> = None;
 
     Service::new()
@@ -92,8 +72,9 @@ pub fn run_service_windows() -> Result<(), &'static str> {
         .can_pause()
         .run(|_, command| match command {
             Command::Start => {
-                task = Some(std::thread::spawn(|| {
-                    if let Err(e) = run(true) {
+                let config = config.clone();
+                task = Some(std::thread::spawn(move || {
+                    if let Err(e) = run(&config, true) {
                         error!("服务退出: {e}");
                         std::process::exit(1)
                     }
@@ -101,16 +82,16 @@ pub fn run_service_windows() -> Result<(), &'static str> {
             }
             Command::Stop => {
                 debug!("服务退出中...");
-                send_service_signal(SignalType::Stop);
-                task.take().unwrap().join().unwrap();
+                LOOP_SIGNAL.0.send_replace(SignalType::Stop);
+                if let Some(handle) = task.take() {
+                    let _ = handle.join();
+                }
             }
             Command::Pause => {
-                debug!("收到暂停信号");
-                send_service_signal(SignalType::Pause);
+                LOOP_SIGNAL.0.send_replace(SignalType::Pause);
             }
             Command::Resume => {
-                debug!("取消暂停，恢复运行...");
-                send_service_signal(SignalType::Run);
+                LOOP_SIGNAL.0.send_replace(SignalType::Run);
             }
             Command::Extended(_) => unreachable!("程序内部错误：不接受扩展命令"),
         })?;

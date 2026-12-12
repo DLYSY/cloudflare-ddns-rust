@@ -1,8 +1,9 @@
 use crate::initialize::load_conf::{Config, DnsRecord, IpResponseFormat, RecordType};
+use bytes::{Bytes, BytesMut};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use log::{debug, info, warn};
 use reqwest::{Client, Response, StatusCode, header::RETRY_AFTER};
-use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
+use serde::{Deserialize, Serialize, Serializer};
 use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::time::{Duration, SystemTime};
@@ -18,18 +19,14 @@ pub struct Updater<'a> {
     config: &'a Config,
     client: Client,
     api_base: Url,
-    // Sorted once, so consecutive dirty records can be batched without building a map each round.
-    order: Vec<usize>,
-    confirmed: Vec<Option<IpAddr>>,
+    // 配置已按区域和凭据分组时，直接按原顺序遍历，不分配索引表。
+    order: Option<Vec<usize>>,
+    enabled: [bool; 2],
+    // 同一地址族共用一个目标 IP。每条记录只需一字节：None 待写，Some(()) 已确认。
+    target: [Option<IpAddr>; 2],
+    confirmed: Vec<Option<()>>,
+    synced: bool,
     retry_at: Option<Instant>,
-    has_v4: bool,
-    has_v6: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Change {
-    index: usize,
-    ip: IpAddr,
 }
 
 impl<'a> Updater<'a> {
@@ -52,55 +49,77 @@ impl<'a> Updater<'a> {
 
     fn with_client(config: &'a Config, client: Client, api_base: Url) -> Self {
         let records = &config.records;
-        let mut order: Vec<_> = (0..records.len()).collect();
-        order
-            .sort_unstable_by(|&a, &b| group(&records[a]).cmp(&group(&records[b])).then(a.cmp(&b)));
+        let order = (!records.is_sorted_by_key(group)).then(|| {
+            let mut indices: Vec<_> = (0..records.len()).collect();
+            indices.sort_unstable_by_key(|&i| (group(&records[i]), i));
+            indices
+        });
+        let mut enabled = [false; 2];
+        for record in records {
+            enabled[record.record_type as usize] = true;
+        }
         Self {
             config,
             client,
             api_base,
             order,
+            enabled,
+            target: [None; 2],
             confirmed: vec![None; records.len()],
+            synced: false,
             retry_at: None,
-            has_v4: records.iter().any(|r| r.record_type == RecordType::A),
-            has_v6: records.iter().any(|r| r.record_type == RecordType::AAAA),
         }
     }
 
     pub async fn tick(&mut self) -> Result<(), &'static str> {
-        let mut failed = false;
-        let (v4, v6) = tokio::join!(
-            self.probe(self.has_v4, RecordType::A, &self.config.ipv4_url),
-            self.probe(self.has_v6, RecordType::AAAA, &self.config.ipv6_url),
-        );
-        let mut logged_ip =
-            |kind: RecordType, value: Result<Option<IpAddr>, &'static str>| match value {
-                Ok(ip) => ip,
-                Err(e) => {
-                    warn!("IPv{} 探测失败: {e}", kind.as_u8());
-                    failed = true;
-                    None
-                }
-            };
-        let v4 = logged_ip(RecordType::A, v4);
-        let v6 = logged_ip(RecordType::AAAA, v6);
-        let writes_ok = self.apply(v4, v6).await;
-        if failed || !writes_ok {
-            Err("部分 DNS 记录未能完成更新")
-        } else {
-            Ok(())
+        // 限流期间不发写请求，也不做本轮用不上的公网 IP 探测。
+        if self.retry_at.is_some_and(|t| t > Instant::now()) {
+            return Err("Cloudflare 写入处于退避期");
         }
+        self.retry_at = None;
+        let (v4, v6) = tokio::join!(
+            self.probe(RecordType::A, &self.config.ipv4_url),
+            self.probe(RecordType::AAAA, &self.config.ipv6_url),
+        );
+        let current = [v4, v6];
+        // 仍然每轮探测；只有上次全部确认且地址未变时，才能跳过记录扫描。
+        if self.synced && current == self.target {
+            return Ok(());
+        }
+        self.synced = false;
+        let available = current.map(|ip| ip.is_some());
+        if available != [false; 2] {
+            let changed = [
+                v4.is_some() && v4 != self.target[0],
+                v6.is_some() && v6 != self.target[1],
+            ];
+            if changed == self.enabled {
+                self.confirmed.fill(None);
+            } else if changed != [false; 2] {
+                // 一个地址族探测失败时保留其历史状态，另一个仍可独立更新。
+                for (record, flag) in self.config.records.iter().zip(&mut self.confirmed) {
+                    if changed[record.record_type as usize] {
+                        *flag = None;
+                    }
+                }
+            }
+            self.target = [v4.or(self.target[0]), v6.or(self.target[1])];
+            self.synced = self.apply(current).await && available == self.enabled;
+        }
+        self.synced.then_some(()).ok_or("部分 DNS 记录未能完成更新")
     }
 
-    async fn probe(
-        &self,
-        enabled: bool,
-        kind: RecordType,
-        url: &Url,
-    ) -> Result<Option<IpAddr>, &'static str> {
-        if !enabled {
-            return Ok(None);
+    async fn probe(&self, kind: RecordType, url: &Url) -> Option<IpAddr> {
+        if !self.enabled[kind as usize] {
+            return None;
         }
+        self.fetch_ip(kind, url)
+            .await
+            .map_err(|e| warn!("{kind:?} 记录地址探测失败: {e}"))
+            .ok()
+    }
+
+    async fn fetch_ip(&self, kind: RecordType, url: &Url) -> Result<IpAddr, &'static str> {
         let response = self
             .client
             .get(url.clone())
@@ -111,38 +130,30 @@ impl<'a> Updater<'a> {
             return Err("HTTP 状态异常");
         }
         let bytes = read_limited(response, PROBE_LIMIT).await?;
-        parse_ip(&bytes, kind, self.config.ip_response_format)
-            .map(Some)
-            .ok_or("响应没有唯一、有效的 IP")
+        parse_ip(&bytes, kind, self.config.ip_response_format).ok_or("响应没有唯一、有效的 IP")
     }
 
-    async fn apply(&mut self, v4: Option<IpAddr>, v6: Option<IpAddr>) -> bool {
+    async fn apply(&mut self, current: [Option<IpAddr>; 2]) -> bool {
         let records = &self.config.records;
-        let current = |i: usize| match records[i].record_type {
-            RecordType::A => v4,
-            RecordType::AAAA => v6,
-        };
-        if self.retry_at.is_some_and(|t| t > Instant::now()) {
-            debug!("Cloudflare 写入处于退避期");
-            return false;
-        }
-        self.retry_at = None;
-        let mut ordered = self.order.iter().copied().peekable();
-        let mut next_batch = |confirmed: &[Option<IpAddr>]| {
-            let first = ordered.find_map(|i| {
-                current(i)
-                    .filter(|ip| Some(*ip) != confirmed[i])
-                    .map(|ip| Change { index: i, ip })
-            })?;
-            let mut batch = vec![first];
+        // 每轮最多格式化两次地址，批次只传索引，不复制 IP、域名和凭据。
+        let addresses = current.map(|ip| ip.map(|ip| ip.to_string()));
+        let mut ordered = (0..records.len())
+            .map(|i| self.order.as_ref().map_or(i, |order| order[i]))
+            .peekable();
+        let mut next_batch = |confirmed: &[Option<()>]| {
+            let dirty = |i: usize| {
+                confirmed[i].is_none() && current[records[i].record_type as usize].is_some()
+            };
+            let first = ordered.find(|&i| dirty(i))?;
+            let mut batch = Vec::with_capacity(self.config.batch_size.min(ordered.len() + 1));
+            batch.push(first);
             while batch.len() < self.config.batch_size {
-                let Some(&i) = ordered.peek() else { break };
-                if group(&records[first.index]) != group(&records[i]) {
+                let Some(i) = ordered.next_if(|&i| group(&records[first]) == group(&records[i]))
+                else {
                     break;
-                }
-                ordered.next();
-                if let Some(ip) = current(i).filter(|ip| Some(*ip) != confirmed[i]) {
-                    batch.push(Change { index: i, ip });
+                };
+                if dirty(i) {
+                    batch.push(i);
                 }
             }
             Some(batch)
@@ -161,12 +172,13 @@ impl<'a> Updater<'a> {
                 else {
                     break;
                 };
-                // A request can reach Cloudflare even if its response never arrives. Don't keep an
-                // older confirmation that could suppress a necessary write if the IP reverts.
-                for change in &batch {
-                    self.confirmed[change.index] = None;
-                }
-                in_flight.push(write_batch(&self.client, &self.api_base, records, batch));
+                in_flight.push(write_batch(
+                    &self.client,
+                    &self.api_base,
+                    records,
+                    &addresses,
+                    batch,
+                ));
             }
             let Some((mut batch, outcome)) = in_flight.next().await else {
                 break;
@@ -174,15 +186,14 @@ impl<'a> Updater<'a> {
             match outcome {
                 Outcome::Confirmed => {
                     updated += batch.len();
-                    for change in batch {
-                        self.confirmed[change.index] = Some(change.ip);
+                    for index in batch {
+                        self.confirmed[index] = Some(());
                     }
                 }
                 Outcome::Rejected
                     if batch.len() > 1 && split_budget > 0 && self.retry_at.is_none() =>
                 {
-                    // A validation rejection rolls back the whole transaction. Isolate bad records,
-                    // but cap the extra traffic in case several batches were misconfigured.
+                    // 校验失败时整批回滚。限制二分次数，避免大量错误配置引发请求风暴。
                     split_budget -= 1;
                     let second = batch.split_off(batch.len() / 2);
                     split_queue.push_back(batch);
@@ -191,11 +202,11 @@ impl<'a> Updater<'a> {
                 Outcome::RateLimited(delay) => {
                     warn!("Cloudflare 写入限流，至少等待 {} 秒", delay.as_secs());
                     let deadline = Instant::now() + delay;
-                    self.retry_at = Some(self.retry_at.map_or(deadline, |old| old.max(deadline)));
+                    self.retry_at = self.retry_at.max(Some(deadline));
                     ok = false;
                 }
                 Outcome::Rejected | Outcome::Failed => {
-                    let record = &records[batch[0].index];
+                    let record = &records[batch[0]];
                     warn!(
                         "Cloudflare 未确认 {} 条记录（首条: {}）",
                         batch.len(),
@@ -247,16 +258,24 @@ fn parse_ip(bytes: &[u8], kind: RecordType, format: IpResponseFormat) -> Option<
     }
 }
 
-async fn read_limited(mut response: Response, limit: usize) -> Result<Vec<u8>, &'static str> {
+async fn read_limited(mut response: Response, limit: usize) -> Result<Bytes, &'static str> {
+    const TOO_LONG: &str = "响应超过长度限制";
     if response.content_length().is_some_and(|n| n > limit as u64) {
-        return Err("响应超过长度限制");
+        return Err(TOO_LONG);
     }
-    let mut bytes = Vec::with_capacity(response.content_length().unwrap_or(0) as usize);
+    // 单块响应直接复用网络缓冲区；解压或分块时按实际收到的字节数限长。
+    let mut bytes = Bytes::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| "无法读取响应")? {
         if chunk.len() > limit - bytes.len() {
-            return Err("响应超过长度限制");
+            return Err(TOO_LONG);
         }
-        bytes.extend_from_slice(&chunk);
+        if bytes.is_empty() {
+            bytes = chunk;
+        } else {
+            let mut buffer = BytesMut::from(bytes);
+            buffer.extend_from_slice(&chunk);
+            bytes = buffer.freeze();
+        }
     }
     Ok(bytes)
 }
@@ -266,43 +285,43 @@ struct Patch<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<&'a str>,
     #[serde(rename = "type")]
-    kind: &'static str,
+    kind: RecordType,
     name: &'a str,
     ttl: u32,
     proxied: bool,
-    #[serde(serialize_with = "serialize_ip")]
-    content: IpAddr,
+    content: &'a str,
 }
 
-fn serialize_ip<S: serde::Serializer>(ip: &IpAddr, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.collect_str(ip)
-}
+type Addresses = [Option<String>; 2];
 
 impl<'a> Patch<'a> {
-    fn new(record: &'a DnsRecord, ip: IpAddr, batch: bool) -> Self {
+    fn new(record: &'a DnsRecord, addresses: &'a Addresses, batch: bool) -> Self {
         Self {
             id: batch.then_some(&record.dns_id),
-            kind: if ip.is_ipv4() { "A" } else { "AAAA" },
+            kind: record.record_type,
             name: &record.name,
             ttl: record.ttl,
             proxied: record.proxied,
-            content: ip,
+            content: addresses[record.record_type as usize]
+                .as_deref()
+                .expect("仅调度探测成功的地址族"),
         }
     }
 }
 
 struct Patches<'a> {
     records: &'a [DnsRecord],
-    changes: &'a [Change],
+    addresses: &'a Addresses,
+    changes: &'a [usize],
 }
 
 impl Serialize for Patches<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(self.changes.len()))?;
-        for change in self.changes {
-            seq.serialize_element(&Patch::new(&self.records[change.index], change.ip, true))?;
-        }
-        seq.end()
+        serializer.collect_seq(
+            self.changes
+                .iter()
+                .map(|&i| Patch::new(&self.records[i], self.addresses, true)),
+        )
     }
 }
 
@@ -318,9 +337,10 @@ async fn write_batch(
     client: &Client,
     api_base: &Url,
     records: &[DnsRecord],
-    changes: Vec<Change>,
-) -> (Vec<Change>, Outcome) {
-    let first = &records[changes[0].index];
+    addresses: &Addresses,
+    changes: Vec<usize>,
+) -> (Vec<usize>, Outcome) {
+    let first = &records[changes[0]];
     let mut url = api_base.clone();
     let is_batch = changes.len() > 1;
     url.path_segments_mut()
@@ -340,13 +360,12 @@ async fn write_batch(
         client.post(url).json(&Batch {
             patches: Patches {
                 records,
+                addresses,
                 changes: &changes,
             },
         })
     } else {
-        client
-            .patch(url)
-            .json(&Patch::new(first, changes[0].ip, false))
+        client.patch(url).json(&Patch::new(first, addresses, false))
     };
     let outcome = match request.bearer_auth(&first.api_token).send().await {
         Ok(response) => write_outcome(response).await,
@@ -401,7 +420,7 @@ fn retry_delay(value: &str) -> Option<Duration> {
             .duration_since(SystemTime::now())
             .unwrap_or_default()
     };
-    // Bound untrusted header values before adding them to an Instant.
+    // 限制服务端指定的退避时间，避免时间戳溢出。
     Some(duration.clamp(Duration::from_secs(1), Duration::from_secs(86_400)))
 }
 

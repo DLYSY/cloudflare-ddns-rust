@@ -1,20 +1,10 @@
-use std::{collections::HashSet, fs, io, sync::OnceLock};
+use serde::de::{Deserializer, SeqAccess, Visitor};
+use std::{collections::HashSet, fs, io, sync::Arc};
 
-pub static CONFIG: OnceLock<Config> = OnceLock::new();
-
-#[derive(Debug, serde::Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, serde::Deserialize, serde::Serialize, Clone, Copy, PartialEq, Eq)]
 pub enum RecordType {
     A,
     AAAA,
-}
-
-impl RecordType {
-    pub fn as_u8(self) -> u8 {
-        match self {
-            Self::A => 4,
-            Self::AAAA => 6,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, serde::Deserialize)]
@@ -28,8 +18,8 @@ pub enum IpResponseFormat {
 
 #[derive(serde::Deserialize)]
 pub struct DnsRecord {
-    pub api_token: String,
-    pub zone_id: String,
+    pub api_token: Arc<str>,
+    pub zone_id: Arc<str>,
     pub dns_id: String,
     #[serde(rename = "type")]
     pub record_type: RecordType,
@@ -38,54 +28,74 @@ pub struct DnsRecord {
     pub proxied: bool,
 }
 
-fn default_delay() -> u64 {
-    60
-}
-fn default_batch_size() -> usize {
-    200
-}
-fn default_max_in_flight() -> usize {
-    4
-}
-fn default_log_level() -> String {
-    if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "info"
+// 边解析边共享重复的令牌和区域，避免先加载所有副本再去重的内存峰值。
+fn read_records<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<DnsRecord>, D::Error> {
+    struct Records;
+    impl<'de> Visitor<'de> for Records {
+        type Value = Vec<DnsRecord>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("DNS 记录数组")
+        }
+
+        fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+            let mut records = Vec::new();
+            let mut shared = HashSet::<Arc<str>>::new();
+            while let Some(mut record) = seq.next_element::<DnsRecord>()? {
+                for field in [&mut record.api_token, &mut record.zone_id] {
+                    if let Some(existing) = shared.get(field) {
+                        *field = existing.clone();
+                    } else {
+                        shared.insert(field.clone());
+                    }
+                }
+                records.push(record);
+            }
+            Ok(records)
+        }
     }
-    .into()
-}
-fn default_ipv4_url() -> url::Url {
-    url::Url::parse("https://ipv4.icanhazip.com/").unwrap()
-}
-fn default_ipv6_url() -> url::Url {
-    url::Url::parse("https://ipv6.icanhazip.com/").unwrap()
+    input.deserialize_seq(Records)
 }
 
 #[derive(serde::Deserialize)]
+#[serde(default)]
 pub struct Config {
-    #[serde(default = "default_delay")]
     pub delay: u64,
-    #[serde(default, alias = "mutli_thread")]
+    #[serde(alias = "mutli_thread")]
     pub multi_thread: bool,
-    #[serde(default = "default_log_level")]
     pub log_level: String,
-    #[serde(default = "default_ipv4_url")]
     pub ipv4_url: url::Url,
-    #[serde(default = "default_ipv6_url")]
     pub ipv6_url: url::Url,
-    #[serde(default)]
     pub ip_response_format: IpResponseFormat,
-    #[serde(default = "default_batch_size")]
     pub batch_size: usize,
-    #[serde(default = "default_max_in_flight")]
     pub max_in_flight: usize,
-    #[serde(rename = "dns_records")]
+    #[serde(rename = "dns_records", deserialize_with = "read_records")]
     pub records: Vec<DnsRecord>,
 }
 
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            delay: 60,
+            multi_thread: false,
+            log_level: if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "info"
+            }
+            .into(),
+            ipv4_url: "https://ipv4.icanhazip.com/".parse().unwrap(),
+            ipv6_url: "https://ipv6.icanhazip.com/".parse().unwrap(),
+            ip_response_format: IpResponseFormat::Plain,
+            batch_size: 200,
+            max_in_flight: 4,
+            records: Vec::new(),
+        }
+    }
+}
+
 impl Config {
-    pub fn init(datadir: &std::path::Path) -> Result<(), String> {
+    pub fn load(datadir: &std::path::Path) -> Result<Self, String> {
         let toml_path = datadir.join("config.toml");
         let json_path = datadir.join("config.json");
         let config = match fs::read(&toml_path) {
@@ -100,10 +110,13 @@ impl Config {
             Err(e) => return Err(format!("无法读取 config.toml | {e}")),
         };
         config.validate()?;
-        CONFIG.set(config).map_err(|_| "Config 已经初始化".into())
+        Ok(config)
     }
 
     fn validate(&self) -> Result<(), String> {
+        if self.records.is_empty() {
+            return Err("未配置任何 dns_records".into());
+        }
         if !(1..=200).contains(&self.batch_size) {
             return Err("batch_size 必须在 1 到 200 之间".into());
         }

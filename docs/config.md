@@ -11,7 +11,7 @@
 ```toml
 delay = 60              # 循环周期，单位：秒，仅在 --loops 下生效，默认 60
 log_level = "trace"     # 日志级别，默认 info
-mutli_thread = false    # 多线程 runtime， 默认 false
+multi_thread = false    # 多线程 runtime， 默认 false
 
 [[dns_records]]
 api_token = "<Your API Token>"
@@ -39,7 +39,7 @@ proxied = true
 {
    "delay": 60,
    "log_level": "trace",
-   "mutli_thread": false,
+   "multi_thread": false,
    "dns_records": [
       {
          "api_token": "<Your API Token>",
@@ -65,9 +65,9 @@ proxied = true
 
 ## 各字段含义
 
-### mutli_thread
+### multi_thread
 
-这指定了使用何种 tokio runtime，默认情况下为 false，这将会使用 `current_thread` runtime。如果指定为 true，脚本将会使用 `mutli_thread` runtime，线程数量是 tokio 的默认值（与当前 CPU 线程数一致）。
+默认使用 Tokio 单线程运行时。设为 `true` 时使用多线程运行时，线程数由 Tokio 决定。旧配置中的 `mutli_thread` 仍然有效，不要同时填写两个字段。
 
 ?> 因为整个脚本的性能瓶颈主要在网络 I/O，对于大多数用户，使用默认的单线程已经足够快了，多线程反而会导致额外的线程调度开销。如果你需要更新的记录确实很多（大几十上百个），那么可以尝试使用多线程的 runtime，这可能可以避免大量 TLS 与 json 解析造成的单线程 CPU 瓶颈。
 
@@ -76,13 +76,13 @@ proxied = true
 | 字段 | 默认值 | 用途 |
 | --- | --- | --- |
 | `delay` | `60` | `--loops` 下每轮结束后等待的秒数。 |
-| `log_level` | `"info"` | release 版的日志级别；无变化的轮询不会输出 INFO。 |
+| `log_level` | `"info"` | release 版的日志级别；无变化的轮询不会输出 INFO。若使用 `info/正则表达式` 一类的内容过滤，需用 `cargo build --release --features log-regex` 编译，否则程序会提示错误并退出。 |
 | `batch_size` | `200` | 每个 Cloudflare 写请求最多更新多少条记录（1–200），按区和 API Token 分组。设为 `1` 可禁用批量接口。 |
 | `max_in_flight` | `4` | 同时在途的 Cloudflare 写请求数（1–32），不是运行时线程数。内存紧张或记录很少时可以设为 `1`。 |
 | `ip_response_format` | `"plain"` | 探测源响应格式：`plain` 为单个完整地址；`json` 读取 `{"ip":"..."}`；`text` 从文本中解析由空白或标点分隔的 IP，仅接受一个不同的匹配地址。 |
 | `ipv4_url` / `ipv6_url` | `https://ipv4.icanhazip.com/` / `https://ipv6.icanhazip.com/` | 自定义 HTTPS IP 探测源。响应上限为 4 KiB；IPv4 和 IPv6 会校验地址族。 |
 
-同组的 A 和 AAAA 变更可以在一个请求中提交。每条记录分别记住上次由 Cloudflare 确认的 IP，失败不影响已确认的记录。批量请求被明确拒绝时会有限度地拆分以定位坏记录；遇到限流会暂停新写入。状态只存在于进程内，重启后第一次运行会重新同步。一次性 `run` 在探测或更新失败时返回非零状态。
+同组的 A 和 AAAA 变更可以在一个请求中提交。每个地址族保存一个目标 IP，每条记录单独标记是否已确认。全部确认后，若下一轮探测地址不变，就不再遍历记录。某个地址族探测失败不影响另一族更新。批量请求被明确拒绝时会有限度地拆分以定位坏记录；限流退避期间暂停探测和新写入。状态只存在于进程内，重启后第一次运行会重新同步。一次性 `run` 在探测或更新失败时返回非零状态。
 
 Docker 镜像默认使用 `--stdout-only`，由容器运行时负责日志保留，不会在数据目录写日志。Linux `scratch` 镜像包含 CA 证书以验证 HTTPS。直接运行二进制时保留原来的文件日志行为，也可手动加 `--stdout-only`。
 
