@@ -33,6 +33,10 @@ pub enum Commands {
         /// data path, default is <current execute>/data
         #[arg(long, default_value_os_t=get_default_data_dir())]
         datadir: std::path::PathBuf,
+
+        /// Write logs to stdout only, without a file writer or rotation.
+        #[arg(long)]
+        stdout_only: bool,
     },
     /// Install components
     Install {
@@ -51,7 +55,7 @@ pub enum Commands {
 
 #[derive(Subcommand)]
 pub enum InstallComponents {
-    /// install as a system service 
+    /// install as a system service
     /// use sc.exe on Windows
     /// use systemd service on unix-like system
     Service,

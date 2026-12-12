@@ -4,22 +4,25 @@ version = "0.2.0"
 edition = "2024"
 authors = ["Ivor D"]
 
+[features]
+# 只有使用 log_level = "info/正则" 的部署才需要链接正则引擎。
+log-regex = ["flexi_logger/textfilter"]
+
 [dependencies]
+bytes = "1"
 tokio = { version = "1", features = [
     "rt-multi-thread",
-    "fs",
     "macros",
-    "parking_lot",
 ] }
-clap = { version = "*", features = ["derive"] }
+clap = { version = "*", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
 ctrlc = { version = "*", features = ["termination"] }
-serde = { version = "*", features = ["derive"] }
+serde = { version = "*", features = ["derive", "rc"] }
 serde_json = "*"
-flexi_logger = { version = "*", features = ["async", "compress", "colors"] }
+flexi_logger = { version = "*", default-features = false, features = ["compress", "colors"] }
 log = "*"
-parking_lot = "*"
-regex = "*"
-toml = "*"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+httpdate = "1"
+toml = { version = "*", default-features = false, features = ["parse", "serde", "std"] }
 url = { version = "*", features = ["serde"] }
 
 [target.'cfg(not(windows))'.dependencies]
