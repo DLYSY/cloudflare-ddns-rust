@@ -1,0 +1,13 @@
+[Unit]
+Description=CloudflareDDNS Service
+After=network.target
+
+[Service]
+Type=simple
+ExecStart={{current_exe}} run --loops --datadir {{datadir}}
+Restart=on-failure
+KillSignal=SIGINT
+
+TimeoutStopSec=20
+[Install]
+WantedBy=multi-user.target
