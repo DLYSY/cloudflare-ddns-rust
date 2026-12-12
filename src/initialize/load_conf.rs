@@ -1,4 +1,3 @@
-use crate::obj::DATA_DIR;
 use std::{collections::HashSet, fs, io, sync::OnceLock};
 
 pub static CONFIG: OnceLock<Config> = OnceLock::new();
@@ -67,8 +66,8 @@ fn default_ipv6_url() -> url::Url {
 pub struct Config {
     #[serde(default = "default_delay")]
     pub delay: u64,
-    #[serde(default)]
-    pub mutli_thread: bool,
+    #[serde(default, alias = "mutli_thread")]
+    pub multi_thread: bool,
     #[serde(default = "default_log_level")]
     pub log_level: String,
     #[serde(default = "default_ipv4_url")]
@@ -86,9 +85,9 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn init() -> Result<(), String> {
-        let toml_path = DATA_DIR.join("config.toml");
-        let json_path = DATA_DIR.join("config.json");
+    pub fn init(datadir: &std::path::Path) -> Result<(), String> {
+        let toml_path = datadir.join("config.toml");
+        let json_path = datadir.join("config.json");
         let config = match fs::read(&toml_path) {
             Ok(bytes) => toml::from_slice::<Self>(&bytes)
                 .map_err(|e| format!("config.toml 格式不正确 | {}", e.message()))?,

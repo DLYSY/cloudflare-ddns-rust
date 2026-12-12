@@ -44,7 +44,7 @@ impl Mock {
     fn config(&self, count: usize) -> Config {
         Config {
             delay: 60,
-            mutli_thread: false,
+            multi_thread: false,
             log_level: "off".into(),
             ipv4_url: self.base.join("ip4").unwrap(),
             ipv6_url: self.base.join("ip6").unwrap(),

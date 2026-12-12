@@ -33,7 +33,7 @@ pub fn run(loops_run: bool) -> Result<(), String> {
     if conf.records.is_empty() {
         return Err("未配置任何 dns_records".into());
     }
-    if conf.mutli_thread {
+    if conf.multi_thread {
         tokio::runtime::Builder::new_multi_thread()
     } else {
         tokio::runtime::Builder::new_current_thread()
