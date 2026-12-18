@@ -1,6 +1,6 @@
 use std::env::current_exe;
 use std::io::ErrorKind;
-use std::process::{self, Command};
+use std::process::Command;
 
 #[cfg(windows)]
 pub fn service() -> Result<(), String> {

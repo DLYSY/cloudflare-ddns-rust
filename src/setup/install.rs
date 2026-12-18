@@ -2,30 +2,30 @@ use std::env::current_exe;
 use std::path::PathBuf;
 use std::process::Command;
 
-// #[cfg(windows)]
-// pub fn service(datadir: &PathBuf) -> Result<(), String> {
-//     let service_command = format!(
-//         "\"{}\" run --loops --datadir \"{}\"",
-//         current_exe().unwrap().display(),
-//         datadir.to_string_lossy()
-//     );
+#[cfg(windows)]
+pub fn service(datadir: &PathBuf) -> Result<(), String> {
+    let service_command = format!(
+        "\"{}\" run --loops --datadir \"{}\"",
+        current_exe().unwrap().display(),
+        datadir.to_string_lossy()
+    );
 
-//     Command::new("sc")
-//         .args([
-//             "create",
-//             "CloudflareDDNS",
-//             "start=delayed-auto",
-//             "binPath=",
-//             &service_command,
-//         ])
-//         .status()
-//         .map_err(|e| format!("创建服务失败，回溯错误：{e}"))?
-//         .success()
-//         .then(|| ())
-//         .ok_or("创建服务失败，请检查是否有管理员权限")?;
-//     Ok(())
-// }
-// #[cfg(unix)]
+    Command::new("sc")
+        .args([
+            "create",
+            "CloudflareDDNS",
+            "start=delayed-auto",
+            "binPath=",
+            &service_command,
+        ])
+        .status()
+        .map_err(|e| format!("创建服务失败，回溯错误：{e}"))?
+        .success()
+        .then(|| ())
+        .ok_or("创建服务失败，请检查是否有管理员权限")?;
+    Ok(())
+}
+#[cfg(unix)]
 pub fn service(datadir: &PathBuf) -> Result<(), String> {
     use std::io::ErrorKind;
     use tera::{Context, Tera};
