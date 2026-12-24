@@ -1,51 +1,25 @@
-use log::{debug, error, trace};
-use regex::{Regex, RegexBuilder};
-use std::sync::{LazyLock, OnceLock};
-use std::{fs, io};
+use serde::de::{Deserializer, SeqAccess, Visitor};
+use std::{collections::HashSet, fs, io, sync::Arc};
 
-pub static CONFIG: OnceLock<Config> = OnceLock::new();
-
-#[derive(Debug, serde::Deserialize, Clone, Copy, PartialEq)]
+#[derive(Debug, serde::Deserialize, serde::Serialize, Clone, Copy, PartialEq, Eq)]
 pub enum RecordType {
     A,
     AAAA,
 }
-impl RecordType {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            RecordType::A => "A",
-            RecordType::AAAA => "AAAA",
-        }
-    }
-    pub fn as_u8(&self) -> u8 {
-        match self {
-            RecordType::A => 4,
-            RecordType::AAAA => 6,
-        }
-    }
-    pub fn re(&self) -> &'static Regex {
-        static RE_IPV4: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])").unwrap()
-        });
-        static RE_IPV6: LazyLock<Regex> = LazyLock::new(|| {
-            RegexBuilder::new(
-                r"\b(?:[A-F0-9]{1,4}:){7}[A-F0-9]{1,4}\b|\b(?:[A-F0-9]{1,4}:)*:[A-F0-9]{1,4}\b",
-            )
-            .case_insensitive(true)
-            .build()
-            .unwrap()
-        });
-        match self {
-            RecordType::A => &RE_IPV4,
-            RecordType::AAAA => &RE_IPV6,
-        }
-    }
+
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpResponseFormat {
+    #[default]
+    Plain,
+    Json,
+    Text,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 pub struct DnsRecord {
-    pub api_token: String,
-    pub zone_id: String,
+    pub api_token: Arc<str>,
+    pub zone_id: Arc<str>,
     pub dns_id: String,
     #[serde(rename = "type")]
     pub record_type: RecordType,
@@ -54,101 +28,105 @@ pub struct DnsRecord {
     pub proxied: bool,
 }
 
-fn get_default_delay() -> u64 {
-    60
-}
-fn get_default_multi_thread() -> bool {
-    false
-}
-fn get_default_log_level() -> String {
-    if cfg!(debug_assertions) {
-        "debug".to_string()
-    } else {
-        "info".to_string()
+// 边解析边共享重复的令牌和区域，避免先加载所有副本再去重的内存峰值。
+fn read_records<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<DnsRecord>, D::Error> {
+    struct Records;
+    impl<'de> Visitor<'de> for Records {
+        type Value = Vec<DnsRecord>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("DNS 记录数组")
+        }
+
+        fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+            let mut records = Vec::new();
+            let mut shared = HashSet::<Arc<str>>::new();
+            while let Some(mut record) = seq.next_element::<DnsRecord>()? {
+                for field in [&mut record.api_token, &mut record.zone_id] {
+                    if let Some(existing) = shared.get(field) {
+                        *field = existing.clone();
+                    } else {
+                        shared.insert(field.clone());
+                    }
+                }
+                records.push(record);
+            }
+            Ok(records)
+        }
     }
-}
-fn get_default_ipv4_url() -> url::Url {
-    url::Url::parse("https://ipv4.icanhazip.com/").unwrap()
-}
-fn get_default_ipv6_url() -> url::Url {
-    url::Url::parse("https://ipv6.icanhazip.com/").unwrap()
+    input.deserialize_seq(Records)
 }
 
-#[derive(Debug, serde::Deserialize)]
-pub struct RawConfig {
-    #[serde(default = "get_default_delay")]
+#[derive(serde::Deserialize)]
+#[serde(default)]
+pub struct Config {
     pub delay: u64,
-    #[serde(default = "get_default_multi_thread")]
+    #[serde(alias = "mutli_thread")]
     pub multi_thread: bool,
-    #[serde(default = "get_default_log_level")]
     pub log_level: String,
-    #[serde(default = "get_default_ipv4_url")]
     pub ipv4_url: url::Url,
-    #[serde(default = "get_default_ipv6_url")]
     pub ipv6_url: url::Url,
-    pub dns_records: Vec<DnsRecord>,
+    pub ip_response_format: IpResponseFormat,
+    pub batch_size: usize,
+    pub max_in_flight: usize,
+    #[serde(rename = "dns_records", deserialize_with = "read_records")]
+    pub records: Vec<DnsRecord>,
 }
 
-enum ConfigFile {
-    Json(fs::File),
-    Toml(Vec<u8>),
-}
-impl ConfigFile {
-    fn parse(self) -> Result<RawConfig, String> {
-        match self {
-            ConfigFile::Json(f) => serde_json::from_reader(io::BufReader::new(f))
-                .map_err(|e| format!("config.json 格式不正确 | {}", e)),
-            ConfigFile::Toml(f) => toml::from_slice::<RawConfig>(&f)
-                .map_err(|e| format!("config.toml 格式不正确 | {}", e)),
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            delay: 60,
+            multi_thread: false,
+            log_level: if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "info"
+            }
+            .into(),
+            ipv4_url: "https://ipv4.icanhazip.com/".parse().unwrap(),
+            ipv6_url: "https://ipv6.icanhazip.com/".parse().unwrap(),
+            ip_response_format: IpResponseFormat::Plain,
+            batch_size: 200,
+            max_in_flight: 4,
+            records: Vec::new(),
         }
     }
 }
 
-#[derive(Debug)]
-pub struct Config {
-    pub delay: u64,
-    pub multi_thread: bool,
-    pub log_level: String,
-    pub ipv4_url: url::Url,
-    pub ipv6_url: url::Url,
-    pub ipv4_records: Vec<DnsRecord>,
-    pub ipv6_records: Vec<DnsRecord>,
-}
-
 impl Config {
-    pub fn init(datadir: &std::path::PathBuf) -> Result<(), String> {
-        let config_file = if datadir.join("config.toml").exists() {
-            trace!("找到 config.toml");
-            ConfigFile::Toml(fs::read(datadir.join("config.toml")).unwrap())
-        } else if datadir.join("config.json").exists() {
-            trace!("找到 config.json");
-            ConfigFile::Json(fs::File::open(datadir.join("config.json")).unwrap())
-        } else {
-            error!("找不到 config.toml 或 config.json");
-            return Err("找不到 config.toml 或 config.json".to_string());
-        };
-
-        match config_file.parse() {
-            Ok(raw_config) => {
-                debug!("成功解析配置文件");
-                let (ipv4_records, ipv6_records) = raw_config
-                    .dns_records
-                    .into_iter()
-                    .partition(|record| record.record_type == RecordType::A);
-
-                CONFIG.set(Config {
-                    delay: raw_config.delay,
-                    multi_thread: raw_config.multi_thread,
-                    log_level: raw_config.log_level,
-                    ipv4_url: raw_config.ipv4_url,
-                    ipv6_url: raw_config.ipv6_url,
-                    ipv4_records: ipv4_records,
-                    ipv6_records: ipv6_records,
-                }).expect("Config should only be set once");
+    pub fn load(datadir: &std::path::Path) -> Result<Self, String> {
+        let toml_path = datadir.join("config.toml");
+        let json_path = datadir.join("config.json");
+        let config = match fs::read(&toml_path) {
+            Ok(bytes) => toml::from_slice::<Self>(&bytes)
+                .map_err(|e| format!("config.toml 格式不正确 | {}", e.message()))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let file =
+                    fs::File::open(json_path).map_err(|e| format!("无法读取 config.json | {e}"))?;
+                serde_json::from_reader(io::BufReader::new(file))
+                    .map_err(|e| format!("config.json 格式不正确 | {e}"))?
             }
-            Err(e) => {
-                error!("{}", e);
-                return Err(e);
+            Err(e) => return Err(format!("无法读取 config.toml | {e}")),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.records.is_empty() {
+            return Err("未配置任何 dns_records".into());
+        }
+        if !(1..=200).contains(&self.batch_size) {
+            return Err("batch_size 必须在 1 到 200 之间".into());
+        }
+        if !(1..=32).contains(&self.max_in_flight) {
+            return Err("max_in_flight 必须在 1 到 32 之间".into());
+        }
+        let mut ids = HashSet::with_capacity(self.records.len());
+        for record in &self.records {
+            if !ids.insert((&record.zone_id, &record.dns_id)) {
+                return Err("配置包含重复的 zone_id / dns_id".into());
             }
         }
         Ok(())
