@@ -6,7 +6,7 @@ mod setup;
 use initialize::{load_conf, parse_args};
 use setup::{install, uninstall};
 
-fn main() -> Result<(), String> {
+fn main() -> anyhow::Result<()> {
     match &*obj::ARGS {
         parse_args::Commands::Run { loops, datadir } => {
             load_conf::Config::init(datadir)?;

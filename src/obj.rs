@@ -5,15 +5,16 @@ use flexi_logger::{
 };
 use log::debug;
 use std::sync::LazyLock;
+use anyhow::anyhow;
 
 use crate::initialize::{load_conf::CONFIG, parse_args};
 
 pub static ARGS: LazyLock<parse_args::Commands> =
     LazyLock::new(|| parse_args::CliArgs::parse().command);
 
-pub fn init_log(datadir: &std::path::PathBuf) -> Result<LoggerHandle, String> {
-    let logger = Logger::try_with_str(&CONFIG.get().ok_or("CONFIG_JSON 未初始化")?.log_level)
-        .map_err(|e| format!("log 等级格式错误，参考 https://docs.rs/flexi_logger/latest/flexi_logger/struct.LogSpecification.html \n{e}"))?
+pub fn init_log(datadir: &std::path::PathBuf) -> anyhow::Result<LoggerHandle> {
+    let logger = Logger::try_with_str(&CONFIG.get().ok_or(anyhow!("CONFIG_JSON 未初始化"))?.log_level)
+        .map_err(|e| anyhow!("log 等级格式错误，参考 https://docs.rs/flexi_logger/latest/flexi_logger/struct.LogSpecification.html \n{e}"))?
         .log_to_file(
             FileSpec::default()
                 .directory(datadir.join("logs")) //定义日志文件位置
@@ -33,7 +34,7 @@ pub fn init_log(datadir: &std::path::PathBuf) -> Result<LoggerHandle, String> {
         .write_mode(WriteMode::Async)
         .append() //指定日志文件为添加内容而不是覆盖重写
         .start()
-        .map_err(|e| format!("无法创建logger句柄,回溯错误:\n{e}"))?;
+        .map_err(|e| anyhow!("无法创建logger句柄,回溯错误:\n{e}"))?;
     debug!("日志初始化成功");
     Ok(logger)
 }

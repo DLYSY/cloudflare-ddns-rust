@@ -21,6 +21,7 @@ parking_lot = "*"
 regex = "*"
 toml = "*"
 url = { version = "*", features = ["serde"] }
+anyhow = "*"
 
 [target.'cfg(not(windows))'.dependencies]
 reqwest = { version = "*", default-features = false, features = [

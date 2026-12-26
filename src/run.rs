@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 use tokio::sync::watch::{self, Receiver, Sender};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, sleep};
+use anyhow::anyhow;
 
 #[cfg(windows)]
 use windows_services::{Command, Service};
@@ -28,10 +29,10 @@ fn system_signal_handler() {
     LOOP_SIGNAL.0.send(SignalType::Stop).unwrap();
 }
 
-pub fn run(loops_run: bool) -> Result<(), String> {
+pub fn run(loops_run: bool) -> anyhow::Result<()> {
     let conf: &'static load_conf::Config = load_conf::CONFIG
         .get()
-        .ok_or("运行run函数时，CONFIG_JSON 未初始化")?;
+        .ok_or(anyhow!("运行run函数时，CONFIG_JSON 未初始化"))?;
 
     type AsyncTask<T> = Box<dyn Fn() -> JoinHandle<T> + Send + Sync>;
 
@@ -61,7 +62,7 @@ pub fn run(loops_run: bool) -> Result<(), String> {
             })
         })
     } else {
-        return Err("未配置任何dns_records".to_string());
+        return Err(anyhow!("未配置任何dns_records"));
     };
 
     if conf.multi_thread {
@@ -74,7 +75,7 @@ pub fn run(loops_run: bool) -> Result<(), String> {
     .map_err(|e| {
         let e = format!("无法创建tokio runtime，回溯错误：{e}");
         error!("{e}");
-        e
+        anyhow!(e)
     })?
     .block_on(async {
         if loops_run {
@@ -85,14 +86,14 @@ pub fn run(loops_run: bool) -> Result<(), String> {
             ctrlc::set_handler(system_signal_handler).map_err(|e| {
                 let e = format!("无法创建系统信号处理器 | {e}");
                 error!("{e}");
-                e
+                anyhow!(e)
             })?;
 
             loop {
                 run_once().await.map_err(|e| {
                     let e = format!("tokio运行时错误: {e}");
                     error!("{e}");
-                    e
+                    anyhow!(e)
                 })?;
                 info!("本次更新完成");
 
@@ -111,7 +112,7 @@ pub fn run(loops_run: bool) -> Result<(), String> {
             run_once().await.map_err(|e| {
                 let e = format!("tokio运行时错误: {e}");
                 error!("{e}");
-                e
+                anyhow!(e)
             })?;
             info!("更新完成");
             Ok(())

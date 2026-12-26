@@ -1,3 +1,4 @@
+use anyhow::anyhow;
 use std::env::current_exe;
 use std::path::PathBuf;
 use std::process::Command;
@@ -26,54 +27,51 @@ pub fn service(datadir: &PathBuf) -> Result<(), String> {
     Ok(())
 }
 #[cfg(unix)]
-pub fn service(datadir: &PathBuf) -> Result<(), String> {
-    use std::io::ErrorKind;
+pub fn service(datadir: &PathBuf) -> anyhow::Result<()> {
+    use super::linux_env::Initer;
     use tera::{Context, Tera};
 
-    match Command::new("systemctl").arg("--version").status() {
-        Ok(_) => {
-            let mut tera = Tera::new();
-            tera.add_raw_template("cloudflareddns.service", include_str!("systemd.service"))
-                .unwrap();
-
+    match Initer::detect() {
+        Some(Initer::Systemd) => {
             let mut context = Context::new();
             context.insert("current_exe", &current_exe().unwrap());
             context.insert("datadir", datadir);
 
             std::fs::write(
                 "/etc/systemd/system/cloudflareddns.service",
-                tera.render("cloudflareddns.service", &context).unwrap(),
+                Tera::one_off(include_str!("systemd.service"), &context, true)?,
             )
-            .map_err(|e| format!("创建服务失败，请检查是否有管理员权限，回溯错误：{e}"))?;
+            .map_err(|e| anyhow!("{e}\nPlease run as root!"))?;
+            
+            println!("\nSuccessfully installed as OpenRC service.\n");
+            println!("next step:");
+            println!("run 'rc-service cloudflareddns start' to start service");
+            println!("run 'rc-update add cloudflareddns' to start service on boot");
             return Ok(());
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            println!("找不到 systemctl，尝试使用 openrc");
-        }
-        Err(e) => {}
-    }
-
-    match Command::new("rc-status").status() {
-        Ok(_) => {
-            let mut tera = Tera::new();
-            tera.add_raw_template("cloudflareddns", include_str!("openrc.sh"))
-                .unwrap();
-
+        Some(Initer::OpenRc) => {
             let mut context = Context::new();
             context.insert("current_exe", &current_exe().unwrap());
             context.insert("datadir", datadir);
 
             std::fs::write(
                 "/etc/init.d/cloudflareddns",
-                tera.render("cloudflareddns", &context).unwrap(),
+                Tera::one_off(include_str!("openrc.sh"), &context, true)?,
             )
-            .map_err(|e| format!("创建服务失败，请检查是否有管理员权限，回溯错误：{e}"))?;
+            .map_err(|e| anyhow!("{e}\nPlease run as root!"))?;
+            
+            println!("\nSuccessfully installed as OpenRC service.\n");
+            println!("next step:");
+            println!("run 'rc-service cloudflareddns start' to start service");
+            println!("run 'rc-update add cloudflareddns' to start service on boot");
             return Ok(());
         }
-        Err(_) => todo!(),
+        None => {
+            return Err(anyhow!(
+                "Seems neither Systemd nor OpenRC, please use schedule mode instead."
+            ));
+        }
     }
-
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -107,43 +105,28 @@ pub fn schedule(datadir: &PathBuf) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-pub fn schedule(datadir: &PathBuf) -> Result<(), String> {
-    use std::io::ErrorKind;
+pub fn schedule(datadir: &PathBuf) -> anyhow::Result<()> {
+    use super::linux_env::Scheduler;
     use tera::{Context, Tera};
 
-    match Command::new("systemctl").arg("--version").status() {
-        Ok(s) if s.success() => {
-            let mut tera = Tera::new();
-            tera.add_raw_template("cloudflareddns.service", include_str!("timer.service"))
-                .unwrap();
-
+    match Scheduler::detect() {
+        Some(Scheduler::Systemd) => {
             let mut context = Context::new();
             context.insert("current_exe", &current_exe().unwrap());
             context.insert("datadir", datadir);
 
             std::fs::write(
                 "/etc/systemd/system/cloudflareddns.service",
-                tera.render("cloudflareddns.service", &context).unwrap(),
+                Tera::one_off(include_str!("timer.service"), &context, true)?,
             )
             .and(std::fs::write(
                 "/etc/systemd/system/cloudflareddns.timer",
                 include_str!("timer.timer"),
             ))
-            .map_err(|e| format!("创建systemd timer失败，请检查是否有管理员权限，回溯错误：{e}"))?;
+            .map_err(|e| anyhow!("创建systemd timer失败，请检查是否有管理员权限，回溯错误：{e}"))?;
             return Ok(());
         }
-        Ok(s) => return Err(format!("systemctl 命令存在但运行错误\n回溯错误：{}", s)),
-
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            println!("找不到 systemctl，尝试使用 crontab");
-        }
-
-        Err(e) => return Err(format!("尝试使用systemctl时发生错误：\n{}", e)),
-    };
-
-    //2>/dev/null：丢弃错误信息
-    match Command::new("crontab").status() {
-        Ok(_) => {
+        Some(Scheduler::Cron) => {
             let cron_job = format!(
                 "*/2 * * * * {} run --datadir {} > /dev/null 2>&1\n",
                 current_exe().unwrap().display(),
@@ -156,12 +139,9 @@ pub fn schedule(datadir: &PathBuf) -> Result<(), String> {
                     cron_job
                 ))
                 .status()
-                .map_err(|e| format!("创建计划任务失败，回溯错误：{e}"))?;
+                .map_err(|e| anyhow!("创建计划任务失败，回溯错误：{e}"))?;
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            return Err("找不到crontab命令".to_string());
-        }
-        Err(e) => return Err(format!("尝试使用crontab时发生错误：\n{}", e)),
-    };
+        None => {}
+    }
     Ok(())
 }

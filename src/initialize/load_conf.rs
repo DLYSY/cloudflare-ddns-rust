@@ -1,3 +1,4 @@
+use anyhow::anyhow;
 use log::{debug, error, trace};
 use regex::{Regex, RegexBuilder};
 use std::sync::{LazyLock, OnceLock};
@@ -94,12 +95,12 @@ enum ConfigFile {
     Toml(Vec<u8>),
 }
 impl ConfigFile {
-    fn parse(self) -> Result<RawConfig, String> {
+    fn parse(self) -> anyhow::Result<RawConfig> {
         match self {
             ConfigFile::Json(f) => serde_json::from_reader(io::BufReader::new(f))
-                .map_err(|e| format!("config.json 格式不正确 | {}", e)),
+                .map_err(|e| anyhow!("config.json 格式不正确 | {}", e)),
             ConfigFile::Toml(f) => toml::from_slice::<RawConfig>(&f)
-                .map_err(|e| format!("config.toml 格式不正确 | {}", e)),
+                .map_err(|e| anyhow!("config.toml 格式不正确 | {}", e)),
         }
     }
 }
@@ -116,7 +117,7 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn init(datadir: &std::path::PathBuf) -> Result<(), String> {
+    pub fn init(datadir: &std::path::PathBuf) -> anyhow::Result<()> {
         let config_file = if datadir.join("config.toml").exists() {
             trace!("找到 config.toml");
             ConfigFile::Toml(fs::read(datadir.join("config.toml")).unwrap())
@@ -125,7 +126,7 @@ impl Config {
             ConfigFile::Json(fs::File::open(datadir.join("config.json")).unwrap())
         } else {
             error!("找不到 config.toml 或 config.json");
-            return Err("找不到 config.toml 或 config.json".to_string());
+            return Err(anyhow!("找不到 config.toml 或 config.json"));
         };
 
         match config_file.parse() {
@@ -136,19 +137,21 @@ impl Config {
                     .into_iter()
                     .partition(|record| record.record_type == RecordType::A);
 
-                CONFIG.set(Config {
-                    delay: raw_config.delay,
-                    multi_thread: raw_config.multi_thread,
-                    log_level: raw_config.log_level,
-                    ipv4_url: raw_config.ipv4_url,
-                    ipv6_url: raw_config.ipv6_url,
-                    ipv4_records: ipv4_records,
-                    ipv6_records: ipv6_records,
-                }).expect("Config should only be set once");
+                CONFIG
+                    .set(Config {
+                        delay: raw_config.delay,
+                        multi_thread: raw_config.multi_thread,
+                        log_level: raw_config.log_level,
+                        ipv4_url: raw_config.ipv4_url,
+                        ipv6_url: raw_config.ipv6_url,
+                        ipv4_records: ipv4_records,
+                        ipv6_records: ipv6_records,
+                    })
+                    .expect("Config should only be set once");
             }
             Err(e) => {
                 error!("{}", e);
-                return Err(e);
+                return Err(anyhow!(e));
             }
         }
         Ok(())
