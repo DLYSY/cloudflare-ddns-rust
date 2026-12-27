@@ -1,22 +1,21 @@
-use anyhow::{Context, anyhow, bail};
-use std::env::current_exe;
+use anyhow::{Context, anyhow};
 use std::process::Command;
 #[cfg(unix)]
 use {
     super::linux_env::{Initer, Scheduler},
     std::io::ErrorKind,
+    std::env::current_exe,
+    anyhow::bail,
 };
 
 #[cfg(windows)]
-pub fn service() -> Result<(), String> {
-    Command::new("sc")
+pub fn service() -> anyhow::Result<()> {
+    Command::new("sc.exe")
         .args(["delete", "CloudflareDDNS"])
         .status()
-        .map_err(|e| format!("删除服务失败，回溯错误：{e}"))?
+        .context("Unable to delete service with sc.exe")?
         .success()
-        .then(|| ())
-        .ok_or("删除服务失败，请检查是否有管理员权限")?;
-    Ok(())
+        .ok_or(anyhow!("sc.exe failed"))
 }
 
 #[cfg(unix)]
@@ -45,14 +44,12 @@ pub fn service() -> anyhow::Result<()> {
 
 #[cfg(windows)]
 pub fn schedule() -> anyhow::Result<()> {
-    Command::new("schtasks")
+    Command::new("schtasks.exe")
         .args(["/delete", "/tn", "CloudflareDDNS", "/f"])
         .status()
-        .map_err(|e| anyhow!("删除计划任务失败，回溯错误：{e}"))?
+        .context("Unable to run schtasks.exe")?
         .success()
-        .then_some(())
-        .ok_or(anyhow!("删除计划任务失败，请检查是否有管理员权限"))?;
-    Ok(())
+        .ok_or(anyhow!("schtasks.exe failed"))
 }
 
 #[cfg(unix)]

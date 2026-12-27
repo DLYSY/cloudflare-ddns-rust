@@ -3,6 +3,8 @@ mod obj;
 mod run;
 mod setup;
 
+#[cfg(windows)]
+use anyhow::bail;
 use initialize::{load_conf, parse_args};
 use setup::{install, uninstall};
 
@@ -16,11 +18,8 @@ fn main() -> anyhow::Result<()> {
             if *loops {
                 match run::run_service_windows() {
                     Ok(_) => return Ok(()),
-                    Err(e) => {
-                        if e != "Use service control manager to start service" {
-                            return Err(e.to_string());
-                        }
-                    }
+                    Err(e) if e != "Use service control manager to start service" => bail!(e),
+                    Err(_) => {}
                 }
             }
             run::run(*loops)?;

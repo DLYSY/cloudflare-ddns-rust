@@ -1,40 +1,44 @@
+use anyhow::Context;
 use anyhow::anyhow;
 use std::env::current_exe;
 use std::path::PathBuf;
 use std::process::Command;
+#[cfg(unix)]
+use {
+    super::linux_env::{Initer, Scheduler},
+    anyhow::bail,
+    tera::{Context, Tera},
+};
 
 #[cfg(windows)]
-pub fn service(datadir: &PathBuf) -> Result<(), String> {
+pub fn service(datadir: &PathBuf) -> anyhow::Result<()> {
     let service_command = format!(
         "\"{}\" run --loops --datadir \"{}\"",
-        current_exe().unwrap().display(),
-        datadir.to_string_lossy()
+        current_exe()?.display(),
+        datadir.display()
     );
 
-    Command::new("sc")
+    Command::new("sc.exe")
         .args([
             "create",
             "CloudflareDDNS",
             "start=delayed-auto",
             "binPath=",
             &service_command,
+            r#"obj=NT AUTHORITY\LocalService"#,
+            "depend=Tcpip/NlaSvc/Dnscache",
         ])
         .status()
-        .map_err(|e| format!("创建服务失败，回溯错误：{e}"))?
+        .context("Unable to create service with sc.exe")?
         .success()
-        .then(|| ())
-        .ok_or("创建服务失败，请检查是否有管理员权限")?;
-    Ok(())
+        .ok_or(anyhow!("sc.exe failed"))
 }
 #[cfg(unix)]
 pub fn service(datadir: &PathBuf) -> anyhow::Result<()> {
-    use super::linux_env::Initer;
-    use tera::{Context, Tera};
-
     match Initer::detect() {
         Some(Initer::Systemd) => {
             let mut context = Context::new();
-            context.insert("current_exe", &current_exe().unwrap());
+            context.insert("current_exe", &current_exe()?);
             context.insert("datadir", datadir);
 
             std::fs::write(
@@ -42,7 +46,7 @@ pub fn service(datadir: &PathBuf) -> anyhow::Result<()> {
                 Tera::one_off(include_str!("systemd.service"), &context, true)?,
             )
             .map_err(|e| anyhow!("{e}\nPlease run as root!"))?;
-            
+
             println!("\nSuccessfully installed as OpenRC service.\n");
             println!("next step:");
             println!("run 'rc-service cloudflareddns start' to start service");
@@ -51,7 +55,7 @@ pub fn service(datadir: &PathBuf) -> anyhow::Result<()> {
         }
         Some(Initer::OpenRc) => {
             let mut context = Context::new();
-            context.insert("current_exe", &current_exe().unwrap());
+            context.insert("current_exe", &current_exe()?);
             context.insert("datadir", datadir);
 
             std::fs::write(
@@ -59,7 +63,7 @@ pub fn service(datadir: &PathBuf) -> anyhow::Result<()> {
                 Tera::one_off(include_str!("openrc.sh"), &context, true)?,
             )
             .map_err(|e| anyhow!("{e}\nPlease run as root!"))?;
-            
+
             println!("\nSuccessfully installed as OpenRC service.\n");
             println!("next step:");
             println!("run 'rc-service cloudflareddns start' to start service");
@@ -75,14 +79,14 @@ pub fn service(datadir: &PathBuf) -> anyhow::Result<()> {
 }
 
 #[cfg(windows)]
-pub fn schedule(datadir: &PathBuf) -> Result<(), String> {
+pub fn schedule(datadir: &PathBuf) -> anyhow::Result<()> {
     let schedule_command = format!(
         "\"{}\" run --datadir \"{}\"",
-        current_exe().unwrap().display(),
+        current_exe()?.display(),
         datadir.display()
     );
 
-    Command::new("schtasks")
+    Command::new("schtasks.exe")
         .args([
             "/create",
             "/tn",
@@ -94,25 +98,20 @@ pub fn schedule(datadir: &PathBuf) -> Result<(), String> {
             "/tr",
             &schedule_command,
             "/ru",
-            "System",
+            r#"NT AUTHORITY\LocalService"#,
         ])
         .status()
-        .map_err(|e| format!("创建计划任务失败，回溯错误：{e}"))?
+        .context("Unable to run schtasks.exe")?
         .success()
-        .then(|| ())
-        .ok_or("创建计划任务失败，请检查是否有管理员权限")?;
-    Ok(())
+        .ok_or(anyhow!("sc.exe failed"))
 }
 
 #[cfg(unix)]
 pub fn schedule(datadir: &PathBuf) -> anyhow::Result<()> {
-    use super::linux_env::Scheduler;
-    use tera::{Context, Tera};
-
     match Scheduler::detect() {
         Some(Scheduler::Systemd) => {
             let mut context = Context::new();
-            context.insert("current_exe", &current_exe().unwrap());
+            context.insert("current_exe", &current_exe()?);
             context.insert("datadir", datadir);
 
             std::fs::write(
@@ -129,7 +128,7 @@ pub fn schedule(datadir: &PathBuf) -> anyhow::Result<()> {
         Some(Scheduler::Cron) => {
             let cron_job = format!(
                 "*/2 * * * * {} run --datadir {} > /dev/null 2>&1\n",
-                current_exe().unwrap().display(),
+                current_exe()?.display(),
                 datadir.display()
             );
             Command::new("sh")
